@@ -441,7 +441,8 @@ struct Open {
 }
 
 impl Open {
-    fn new(filename: PathBuf, framework: Framework, device: Option<Device>) -> PyResult<Self> {
+    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm: bool) -> PyResult<Self> {
+        // println!("[safetensors] safeopen: filename={}", filename.display());
         let file = File::open(&filename).map_err(|_| {
             PyFileNotFoundError::new_err(format!(
                 "No such file or directory: {}",
@@ -546,6 +547,7 @@ impl Open {
                         .into();
                     let size: PyObject = buffer.len().into_pyobject(py)?.into();
                     let shared: PyObject = PyBool::new(py, false).to_owned().into();
+                    let py_usm: PyObject = PyBool::new(py, usm).to_owned().into();
                     let (size_name, storage_name) = if version >= Version::new(2, 0, 0) {
                         (intern!(py, "nbytes"), intern!(py, "UntypedStorage"))
                     } else {
@@ -553,18 +555,29 @@ impl Open {
                     };
 
                     let kwargs =
-                        [(intern!(py, "shared"), shared), (size_name, size)].into_py_dict(py)?;
+                        [(intern!(py, "shared"), shared), (size_name, size), (intern!(py, "usm"), py_usm)].into_py_dict(py)?;
                     let storage = module
                         .getattr(storage_name)?
-                        // .getattr(intern!(py, "from_file"))?
                         .call_method("from_file", (py_filename,), Some(&kwargs))?;
 
-                    let untyped: PyBound<'_, PyAny> = match storage.getattr(intern!(py, "untyped"))
-                    {
+                    let untyped: PyBound<'_, PyAny> = match storage.getattr(intern!(py, "untyped")) {
                         Ok(untyped) => untyped,
                         Err(_) => storage.getattr(intern!(py, "_untyped"))?,
                     };
-                    let storage = untyped.call0()?.into_pyobject(py)?.into();
+                    let mut untyped_storage = untyped.call0()?;
+
+                    // share with device
+                    if usm && device != Device::Cpu {
+                        // Check device
+                        let py_device: PyObject = device.clone().into_pyobject(py)?.into();
+                        let torch_device = module.getattr(intern!(py, "device"))?.call1((py_device,))?;
+                        // println!("[safetensors] sharing storage to device: {}", device);
+                        // Call share_ function
+                        let kwargs = [(intern!(py, "device"), torch_device.clone())].into_py_dict(py)?;
+                        untyped_storage = untyped_storage.call_method("share_", (), Some(&kwargs))?;
+                    }
+
+                    let storage = untyped_storage.into_pyobject(py)?.into();
                     let gil_storage = OnceLock::new();
                     gil_storage.get_or_init_py_attached(py, || storage);
 
@@ -781,7 +794,7 @@ impl Open {
 
                     let sys = PyModule::import(py, intern!(py, "sys"))?;
                     let byteorder: String = sys.getattr(intern!(py, "byteorder"))?.extract()?;
-
+                    // println!("[safetensors] get_slice asarray: name={name}, start={start}, stop={stop}, dtype={:?}, shape={:?}, device={}", info.dtype, info.shape, self.device);
                     let mut tensor = torch
                         .getattr(intern!(py, "asarray"))?
                         .call((storage_slice,), Some(&kwargs))?
@@ -849,13 +862,14 @@ impl Open {
     /// ```
     pub fn get_slice(&self, name: &str) -> PyResult<PySafeSlice> {
         if let Some(info) = self.metadata.info(name) {
-            Ok(PySafeSlice {
+            let result = PySafeSlice {
                 info: info.clone(),
                 framework: self.framework.clone(),
                 offset: self.offset,
                 device: self.device.clone(),
                 storage: self.storage.clone(),
-            })
+            };
+            Ok(result)
         } else {
             Err(SafetensorError::new_err(format!(
                 "File does not contain tensor {name}",
@@ -895,9 +909,9 @@ impl safe_open {
 #[pymethods]
 impl safe_open {
     #[new]
-    #[pyo3(signature = (filename, framework, device=Some(Device::Cpu)))]
-    fn new(filename: PathBuf, framework: Framework, device: Option<Device>) -> PyResult<Self> {
-        let inner = Some(Open::new(filename, framework, device)?);
+    #[pyo3(signature = (filename, framework, device=Some(Device::Cpu), usm=false))]
+    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm: bool) -> PyResult<Self> {
+        let inner = Some(Open::new(filename, framework, device, usm)?);
         Ok(Self { inner })
     }
 
@@ -1511,7 +1525,7 @@ impl _safe_open_handle {
             let filename: PathBuf = filename.extract(py)?;
             Ok(filename)
         })?;
-        let inner = Some(Open::new(filename, framework, device)?);
+        let inner = Some(Open::new(filename, framework, device, false)?);
         Ok(Self { inner })
     }
 
