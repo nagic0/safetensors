@@ -441,15 +441,14 @@ struct Open {
 }
 
 impl Open {
-    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm: bool) -> PyResult<Self> {
-        // println!("[safetensors] safeopen: filename={}", filename.display());
+    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm_device: &str) -> PyResult<Self> {
         let file = File::open(&filename).map_err(|_| {
             PyFileNotFoundError::new_err(format!(
                 "No such file or directory: {}",
                 filename.display()
             ))
         })?;
-        let device = device.unwrap_or(Device::Cpu);
+        let mut device = device.unwrap_or(Device::Cpu);
         if device != Device::Cpu
             && framework != Framework::Pytorch
             && framework != Framework::Paddle
@@ -547,7 +546,7 @@ impl Open {
                         .into();
                     let size: PyObject = buffer.len().into_pyobject(py)?.into();
                     let shared: PyObject = PyBool::new(py, false).to_owned().into();
-                    let py_usm: PyObject = PyBool::new(py, usm).to_owned().into();
+                    let py_usm: PyObject = PyBool::new(py, !usm_device.is_empty()).to_owned().into();
                     let (size_name, storage_name) = if version >= Version::new(2, 0, 0) {
                         (intern!(py, "nbytes"), intern!(py, "UntypedStorage"))
                     } else {
@@ -567,14 +566,15 @@ impl Open {
                     let mut untyped_storage = untyped.call0()?;
 
                     // share with device
-                    if usm && device != Device::Cpu {
-                        // Check device
-                        let py_device: PyObject = device.clone().into_pyobject(py)?.into();
-                        let torch_device = module.getattr(intern!(py, "device"))?.call1((py_device,))?;
-                        // println!("[safetensors] sharing storage to device: {}", device);
-                        // Call share_ function
-                        let kwargs = [(intern!(py, "device"), torch_device.clone())].into_py_dict(py)?;
-                        untyped_storage = untyped_storage.call_method("share_", (), Some(&kwargs))?;
+                    if !usm_device.is_empty() {
+                        // Parse usm_device string to Device
+                        let usm_device_obj = usm_device.into_pyobject(py)?;
+                        device = Device::extract_bound(&usm_device_obj)?;
+                        // println!("Using USM device: {}", device);
+                        // Call usm_share_ function
+                        let torch_device: PyObject = usm_device_obj.into();
+                        let kwargs = [(intern!(py, "device"), torch_device)].into_py_dict(py)?;
+                        untyped_storage = untyped_storage.call_method("usm_share_", (), Some(&kwargs))?;
                     }
 
                     let storage = untyped_storage.into_pyobject(py)?.into();
@@ -909,9 +909,9 @@ impl safe_open {
 #[pymethods]
 impl safe_open {
     #[new]
-    #[pyo3(signature = (filename, framework, device=Some(Device::Cpu), usm=false))]
-    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm: bool) -> PyResult<Self> {
-        let inner = Some(Open::new(filename, framework, device, usm)?);
+    #[pyo3(signature = (filename, framework, device=Some(Device::Cpu), usm_device=""))]
+    fn new(filename: PathBuf, framework: Framework, device: Option<Device>, usm_device: &str) -> PyResult<Self> {
+        let inner = Some(Open::new(filename, framework, device, usm_device)?);
         Ok(Self { inner })
     }
 
@@ -1525,7 +1525,7 @@ impl _safe_open_handle {
             let filename: PathBuf = filename.extract(py)?;
             Ok(filename)
         })?;
-        let inner = Some(Open::new(filename, framework, device, false)?);
+        let inner = Some(Open::new(filename, framework, device, "")?);
         Ok(Self { inner })
     }
 

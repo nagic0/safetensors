@@ -68,10 +68,10 @@ class safe_open:
         device (`str`, defaults to `"cpu"`):
             The device on which you want the tensors.
         
-        usm (`bool`, defaults to `False`):
-            Whether to use USM allocation when possible (only for `pt` framework and `xpu` device).
+        usm_device (`str`, defaults to ``):
+            The USM device to use when framework is `pt`. Defaults to empty string, which means no USM is used.
     """
-    def __init__(self, filename, framework, device=..., usm=False):
+    def __init__(self, filename, framework, device=..., usm_device=""):
         pass
 
     def __enter__(self):
