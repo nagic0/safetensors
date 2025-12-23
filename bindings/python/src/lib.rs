@@ -376,13 +376,21 @@ impl<'py> IntoPyObject<'py> for Device {
     }
 }
 
+#[derive(Debug)]
+struct TorchState {
+    // The raw UntypedStorage
+    storage: OnceLock<PyObject>, 
+    // The full view tensor
+    mps_base_view: OnceLock<PyObject>,
+}
+
 enum Storage {
     Mmap(Mmap),
     /// Torch specific mmap
     /// This allows us to not manage it
     /// so Pytorch can handle the whole lifecycle.
     /// https://pytorch.org/docs/stable/storage.html#torch.TypedStorage.from_file.
-    Torch(OnceLock<PyObject>),
+    Torch(TorchState),
     // Paddle specific mmap
     // This allows us to not manage the lifecycle of the storage,
     // Paddle can handle the whole lifecycle.
@@ -581,7 +589,13 @@ impl Open {
                     let gil_storage = OnceLock::new();
                     gil_storage.get_or_init_py_attached(py, || storage);
 
-                    Ok(Storage::Torch(gil_storage))
+                    // Initialize the State with an empty lock for the base view
+                    let torch_state = TorchState {
+                        storage: gil_storage,
+                        mps_base_view: OnceLock::new(),
+                    };
+
+                    Ok(Storage::Torch(torch_state))
                 } else {
                     Ok(Storage::Mmap(buffer))
                 }
@@ -757,7 +771,7 @@ impl Open {
                     Ok(tensor.into_pyobject(py)?.into())
                 })
             }
-            Storage::Torch(storage) => {
+            Storage::Torch(state) => {
                 Python::with_gil(|py| -> PyResult<PyObject> {
                     let torch = get_module(py, &TORCH_MODULE)?;
                     let dtype: PyObject = get_pydtype(torch, info.dtype, false)?;
@@ -783,23 +797,68 @@ impl Open {
 
                     let start = (info.data_offsets.0 + self.offset) as isize;
                     let stop = (info.data_offsets.1 + self.offset) as isize;
-                    let slice = PySlice::new(py, start, stop, 1);
-                    let storage: &PyObject = storage
+                    let storage_obj: &PyObject = state.storage
                         .get()
                         .ok_or_else(|| SafetensorError::new_err("Could not find storage"))?;
-                    let storage: &PyBound<PyAny> = storage.bind(py);
-                    let storage_slice = storage
-                        .getattr(intern!(py, "__getitem__"))?
-                        .call1((slice,))?;
+                    let storage_bound: &PyBound<PyAny> = storage_obj.bind(py);
+                    
+                    // Special logic for MPS backend, because it does not support slicing directly on the storage
+                    // We need to create a tensor from the storage first, then slice the tensor
+                    let mut tensor = if self.device == Device::Mps {
+                        // Check if we already have the cached base tensor
+                        let base_tensor: PyBound<PyAny> = if let Some(t) = state.mps_base_view.get() {
+                            // Hit cache: use the existing full tensor
+                            t.bind(py).clone()
+                        } else {
+                            // Miss cache: Create the full tensor using .set_()
+                            
+                            // 1. Get total bytes (only once per file load theoretically)
+                            let total_nbytes: usize = storage_bound
+                                .call_method0(intern!(py, "nbytes"))? 
+                                .extract()?;
+                            
+                            // 2. Create empty tensor container
+                            let empty_args = (0,);
+                            let empty_tensor = torch.call_method("empty", empty_args, Some(&kwargs))?;
+                            
+                            // 3. Link storage to tensor without copy
+                            // tensor.set_(storage, storage_offset=0, size=(total_nbytes,), stride=(1,))
+                            let size_tuple = (total_nbytes,);
+                            let stride_tuple = (1,);
+                            empty_tensor.call_method1("set_", (storage_bound, 0, size_tuple, stride_tuple))?;
+                            
+                            // 4. Cache it
+                            // We use `set` which returns Result. If another thread beat us to it,
+                            // we just ignore the error and get the value that was set.
+                            let _ = state.mps_base_view.set(empty_tensor.clone().unbind());
+                            
+                            empty_tensor
+                        };
+
+                        // 5. Slice the Tensor (Logic View, changes storage_offset only)
+                        let slice = PySlice::new(py, start, stop, 1);
+                        let sliced_tensor = base_tensor.call_method1("__getitem__", (slice,))?;
+                        
+                        // 6. View as target dtype
+                        sliced_tensor.getattr(intern!(py, "view"))?
+                            .call((), Some(&view_kwargs))?
+
+                    } else {
+                        // Standard path: Slice storage directly
+                        let slice = PySlice::new(py, start, stop, 1);
+                        let storage_slice = storage_bound
+                            .getattr(intern!(py, "__getitem__"))?
+                            .call1((slice,))?;
+
+                        torch
+                            .getattr(intern!(py, "asarray"))?
+                            .call((storage_slice,), Some(&kwargs))?
+                            .getattr(intern!(py, "view"))?
+                            .call((), Some(&view_kwargs))?
+                    };
 
                     let sys = PyModule::import(py, intern!(py, "sys"))?;
                     let byteorder: String = sys.getattr(intern!(py, "byteorder"))?.extract()?;
-                    // println!("[safetensors] get_slice asarray: name={name}, start={start}, stop={stop}, dtype={:?}, shape={:?}, device={}", info.dtype, info.shape, self.device);
-                    let mut tensor = torch
-                        .getattr(intern!(py, "asarray"))?
-                        .call((storage_slice,), Some(&kwargs))?
-                        .getattr(intern!(py, "view"))?
-                        .call((), Some(&view_kwargs))?;
 
                     if byteorder == "big" {
                         let inplace_kwargs =
@@ -1142,7 +1201,7 @@ impl PySafeSlice {
                     )
                 })
             }
-            Storage::Torch(storage) => Python::with_gil(|py| -> PyResult<PyObject> {
+            Storage::Torch(state) => Python::with_gil(|py| -> PyResult<PyObject> {
                 let torch = get_module(py, &TORCH_MODULE)?;
                 let dtype: PyObject = get_pydtype(torch, self.info.dtype, false)?;
                 let torch_uint8: PyObject = get_pydtype(torch, Dtype::U8, false)?;
@@ -1154,12 +1213,12 @@ impl PySafeSlice {
                 let start = (self.info.data_offsets.0 + self.offset) as isize;
                 let stop = (self.info.data_offsets.1 + self.offset) as isize;
                 let slice = PySlice::new(py, start, stop, 1);
-                let storage: &PyObject = storage
+                let storage_obj: &PyObject = state.storage
                     .get()
                     .ok_or_else(|| SafetensorError::new_err("Could not find storage"))?;
-                let storage: &PyBound<'_, PyAny> = storage.bind(py);
+                let storage_bound: &PyBound<PyAny> = storage_obj.bind(py);
 
-                let storage_slice = storage
+                let storage_slice = storage_bound
                     .getattr(intern!(py, "__getitem__"))?
                     .call1((slice,))?;
 
